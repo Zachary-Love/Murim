@@ -64,8 +64,8 @@ pub struct ReviewPr {
     pub issue: Option<LinkedIssue>,
     pub bucket: Bucket,
     pub health: PrHealth,
-    /// a person (not a bot like Bugbot) already reviewed it
-    pub reviewed: bool,
+    /// people (not bots like Bugbot) who already reviewed it, the user included
+    pub reviewers: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -136,7 +136,7 @@ pub fn to_review(n: &Value, requested: bool) -> Option<ReviewPr> {
         requested,
         issue: None,
         bucket: bucket(health.overall),
-        reviewed: n["latestReviews"]["nodes"].as_array().is_some_and(|a| a.iter().any(|r| r["author"]["__typename"] != "Bot")),
+        reviewers: n["latestReviews"]["nodes"].as_array().into_iter().flatten().filter(|r| r["author"]["__typename"] != "Bot").map(|r| s(&r["author"]["login"])).collect(),
         owner,
         repo,
         health,
@@ -196,13 +196,13 @@ pub struct Reviews {
 }
 
 fn search_query() -> String {
-    format!("query($q:String!){{viewer{{login}} search(query:$q,type:ISSUE,first:50){{nodes{{... on PullRequest{{{} body headRefName author{{login}} latestReviews(first:10){{nodes{{author{{__typename}}}}}} repository{{name owner{{login}}}}}}}}}}}}", github::PR_HEALTH)
+    format!("query($q:String!){{viewer{{login}} search(query:$q,type:ISSUE,first:50){{nodes{{... on PullRequest{{{} body headRefName author{{login}} latestReviews(first:10){{nodes{{author{{__typename login}}}}}} repository{{name owner{{login}}}}}}}}}}}}", github::PR_HEALTH)
 }
 
 /// Many PR URLs in one query (aliases p0, p1, …): one point for the batch instead of one per PR.
 pub fn urls_query(n: usize) -> String {
     let vars: Vec<String> = (0..n).map(|i| format!("$u{i}:URI!")).collect();
-    let body: String = (0..n).map(|i| format!("p{i}:resource(url:$u{i}){{... on PullRequest{{{} body headRefName author{{login}} latestReviews(first:10){{nodes{{author{{__typename}}}}}} repository{{name owner{{login}}}}}}}} ", github::PR_HEALTH)).collect();
+    let body: String = (0..n).map(|i| format!("p{i}:resource(url:$u{i}){{... on PullRequest{{{} body headRefName author{{login}} latestReviews(first:10){{nodes{{author{{__typename login}}}}}} repository{{name owner{{login}}}}}}}} ", github::PR_HEALTH)).collect();
     format!("query({}){{{body}}}", vars.join(","))
 }
 
@@ -553,8 +553,10 @@ mod tests {
         assert!(!crate::pavilion::wants_review(&p, true)); // our agent already has a session
         n["latestReviews"] = json!({"nodes": [{"author": {"__typename": "Bot"}}]});
         assert!(crate::pavilion::wants_review(&to_review(&n, true).unwrap(), false)); // Bugbot doesn't count
-        n["latestReviews"] = json!({"nodes": [{"author": {"__typename": "Bot"}}, {"author": {"__typename": "User"}}]});
-        assert!(!crate::pavilion::wants_review(&to_review(&n, true).unwrap(), false));
+        n["latestReviews"] = json!({"nodes": [{"author": {"__typename": "Bot", "login": "bugbot"}}, {"author": {"__typename": "User", "login": "amy"}}]});
+        let p = to_review(&n, true).unwrap();
+        assert_eq!(p.reviewers, vec!["amy".to_string()]);
+        assert!(!crate::pavilion::wants_review(&p, false));
         assert!(!crate::pavilion::wants_review(&to_review(&node(2, "bob", "x"), true).unwrap(), false)); // no checks
     }
 

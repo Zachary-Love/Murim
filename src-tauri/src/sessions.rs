@@ -257,7 +257,8 @@ pub fn changes_prompt(feedback: &str) -> String {
 }
 
 pub fn on_hook(app: &AppHandle, task: &str, ev: &Value) {
-    let stop = ev["hook_event_name"] == "Stop";
+    // not a real stop while background agents run: no "reply needed?" / quality pass until they report back
+    let stop = ev["hook_event_name"] == "Stop" && !hooks::agents_pending(ev);
     // the turn died on an API error (rate limit, overloaded, auth…): Claude Code sends this instead of Stop
     let failed = ev["hook_event_name"] == "StopFailure";
     let error = ev["error"].as_str().unwrap_or("unknown").to_string();

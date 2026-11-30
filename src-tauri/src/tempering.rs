@@ -100,6 +100,8 @@ pub struct Review {
 pub struct PrDetail {
     pub sha: String,
     pub base: String,
+    /// base branch tip: a conflict retries when it moves (a failed attempt leaves the PR's own sha unchanged)
+    pub base_sha: String,
     pub checks: Vec<FailCheck>,
     /// unresolved, non-outdated
     pub threads: Vec<Thread>,
@@ -162,7 +164,7 @@ pub fn parse_detail(j: &Value, h: &PrHealth) -> Option<PrDetail> {
         .filter(|r| r["state"] == "CHANGES_REQUESTED" && r["author"]["login"] != *me && !s(&r["body"]).trim().is_empty())
         .map(|r| Review { id: s(&r["id"]), author: s(&r["author"]["login"]), body: s(&r["body"]) })
         .collect();
-    Some(PrDetail { sha: s(&n["headRefOid"]), base: s(&n["baseRefName"]), checks, threads, reviews })
+    Some(PrDetail { sha: s(&n["headRefOid"]), base: s(&n["baseRefName"]), base_sha: s(&n["baseRef"]["target"]["oid"]), checks, threads, reviews })
 }
 
 pub fn thread_key(t: &Thread) -> String {
@@ -228,12 +230,14 @@ pub fn decide(d: &PrDetail, h: &PrHealth, m: &mut Memory) -> Vec<Action> {
         "A reviewer requested changes on the PR:\n{}\n\nMake the changes and push to the PR branch. (Review summaries have no thread: no reply line needed.)",
         new_reviews.iter().map(|r| format!("- {}: {}", r.author, r.body.replace('\n', " "))).collect::<Vec<_>>().join("\n")
     );
-    let conflict = h.conflict && !m.escalated.contains(&Kind::Conflict) && !m.handled.contains(&format!("conflict:{}", d.sha));
+    let conflict_key = format!("conflict:{}:{}", d.sha, d.base_sha);
+    let conflict = h.conflict && !m.escalated.contains(&Kind::Conflict) && !m.handled.contains(&conflict_key);
     let triggers = [
         (Kind::Ci, ci_keys, ci_prompt, ci_logs),
         (Kind::Thread, new_threads.iter().map(|t| thread_key(t)).collect(), thread_prompt(&new_threads), vec![]),
         (Kind::Review, new_reviews.iter().map(|r| review_key(r)).collect(), review_prompt, vec![]),
-        (Kind::Conflict, if conflict { vec![format!("conflict:{}", d.sha)] } else { vec![] }, format!("The PR has merge conflicts. Rebase onto {}, resolve the conflicts, and push.", d.base), vec![]),
+        // merge, not rebase: a rebased branch needs a force push, which Claude won't do unasked (the push fails, nothing changes)
+        (Kind::Conflict, if conflict { vec![conflict_key] } else { vec![] }, format!("The PR has merge conflicts with {b}. Run `git fetch origin && git merge origin/{b}`, resolve every conflict (keep both sides' intent), make sure it builds and the tests pass, commit the merge and `git push` (a normal push: no rebase, no force push).", b = d.base), vec![]),
     ];
     for (kind, keys, prompt, logs) in triggers {
         if keys.is_empty() {
@@ -624,7 +628,7 @@ mod tests {
         h
     }
     fn failing(sha: &str) -> PrDetail {
-        PrDetail { sha: sha.into(), base: "main".into(), checks: vec![FailCheck { name: "build".into(), run_id: Some(9) }], threads: vec![], reviews: vec![] }
+        PrDetail { sha: sha.into(), base: "main".into(), base_sha: String::new(), checks: vec![FailCheck { name: "build".into(), run_id: Some(9) }], threads: vec![], reviews: vec![] }
     }
     fn red() -> PrHealth {
         health(|h| (h.ci, h.failing_checks) = (Ci::Failing, vec!["build".into()]))
@@ -675,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn conflict_once_per_sha() {
+    fn conflict_once_per_head_and_base() {
         let d = PrDetail { sha: "s".into(), base: "develop".into(), ..Default::default() };
         let h = health(|h| h.conflict = true);
         let mut m = Memory::default();
@@ -684,6 +688,7 @@ mod tests {
             x => panic!("{x:?}"),
         }
         assert!(decide(&d, &h, &mut m).is_empty());
+        assert_eq!(invokes(&decide(&PrDetail { base_sha: "b2".into(), ..d.clone() }, &h, &mut m)), 1); // base moved: try again
         assert_eq!(invokes(&decide(&PrDetail { sha: "s2".into(), ..d }, &h, &mut m)), 1);
     }
 

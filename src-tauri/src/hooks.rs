@@ -71,6 +71,12 @@ pub fn on_stop(flow: PrFlow, last_msg: &str, has_pr: bool, tempering_turn: bool)
     }
 }
 
+/// Stop while sub-agents or workflows still run in the background: Claude's turn ended, but it's waiting on them,
+/// not on the user; they wake it again when done. Background shells/monitors don't count (a dev server never ends).
+pub fn agents_pending(ev: &Value) -> bool {
+    ev["background_tasks"].as_array().is_some_and(|t| t.iter().any(|t| matches!(t["type"].as_str(), Some("subagent" | "workflow"))))
+}
+
 pub struct Hooks {
     pub port: u16,
     pub token: String,
@@ -91,6 +97,7 @@ pub fn next_status(cur: Status, ev: &Value) -> (Status, Option<Value>) {
             Some("idle_prompt") if cur != Status::Idle => (Status::NeedsInput, None),
             _ => (cur, None),
         },
+        "Stop" if agents_pending(ev) => (Status::Working, None),
         "Stop" | "StopFailure" => (Status::Idle, None), // StopFailure: the turn died on an API error
         "SessionEnd" => (Status::Ended, None),
         _ => (cur, None),
@@ -153,6 +160,10 @@ mod tests {
         assert_eq!(n(Working, json!({"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":q}})), (NeedsInput, Some(q)));
         assert_eq!(n(Working, json!({"hook_event_name":"Notification","notification_type":"permission_prompt"})), (NeedsInput, None));
         assert_eq!(n(Working, json!({"hook_event_name":"Notification","notification_type":"idle_prompt"})).0, NeedsInput);
+        let bg = |t: &str| json!({"hook_event_name":"Stop","background_tasks":[{"id":"1","type":t,"status":"running","description":"x"}]});
+        assert_eq!(n(Working, bg("subagent")).0, Working);
+        assert_eq!(n(Working, bg("shell")).0, Idle);
+        assert_eq!(n(Working, json!({"hook_event_name":"Stop","background_tasks":[]})).0, Idle);
         assert_eq!(n(Idle, json!({"hook_event_name":"Notification","notification_type":"idle_prompt"})).0, Idle);
         assert_eq!(n(Working, json!({"hook_event_name":"Notification","notification_type":"auth_success"})).0, Working);
         assert_eq!(n(Working, json!({"hook_event_name":"Stop"})).0, Idle);

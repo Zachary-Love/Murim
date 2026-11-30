@@ -319,6 +319,9 @@ pub fn decide(v: &IssueView) -> Decision {
     if let Some(b) = v.issue.blockers.iter().find(|b| !b.done) {
         return d(Column::Blocked, format!("blocked by {}", b.identifier));
     }
+    if v.pr.is_some_and(approved) {
+        return d(Column::NeedsYou, "ready to merge");
+    }
     if v.session.is_some() || v.pr.is_some() {
         return d(Column::Watching, if v.pr.is_some() { "PR open" } else { "idle" });
     }
@@ -405,12 +408,20 @@ fn decide_plan(v: &IssueView, fp: &str) -> Decision {
     }
 }
 
+/// The user's PR is approved with nothing left to fix (CI green, no comments or conflicts): theirs to merge.
+/// A repo without review rules reads ReadyToMerge with no approval; that isn't "someone approved it".
+pub fn approved(p: &PrHealth) -> bool {
+    p.overall == Overall::ReadyToMerge && p.review_decision.as_deref() == Some("APPROVED")
+}
+
 /// Someone else's PR. Pavilion never starts review agents; it only shows them.
 /// `yours`: automatic reviews are off and the PR is ready for a review (see wants_review): it's the user's to do.
-pub fn decide_review(s: Option<&SessionInfo>, draft: bool, requested: bool, yours: bool) -> Decision {
+/// `reviewers`: people who already reviewed it (the user outside Pavilion, or a teammate): nothing left for the user.
+pub fn decide_review(s: Option<&SessionInfo>, draft: bool, requested: bool, yours: bool, reviewers: &[String]) -> Decision {
     match s {
-        Some(s) if s.status == Status::NeedsInput => d(Column::NeedsYou, format!("review agent {}", asks(s))),
         s if live(s) => d(Column::Working, "review agent running"),
+        _ if !reviewers.is_empty() => d(Column::Watching, format!("reviewed by {}", reviewers.join(", "))),
+        Some(s) if s.status == Status::NeedsInput => d(Column::NeedsYou, format!("review agent {}", asks(s))),
         Some(_) if draft => d(Column::NeedsYou, "review draft ready"),
         None if yours => d(Column::NeedsYou, "ready for your review"),
         _ => d(Column::Watching, if requested { "review requested" } else { "team PR" }),
@@ -420,7 +431,7 @@ pub fn decide_review(s: Option<&SessionInfo>, draft: bool, requested: bool, your
 /// Someone else's PR worth an automatic review: open, not a draft, CI passing, no person reviewed it yet
 /// (bot reviews like Bugbot don't count), and no review agent of ours ran on it.
 pub fn wants_review(p: &crate::reviews::ReviewPr, has_session: bool) -> bool {
-    !has_session && !p.reviewed && !p.health.is_draft && p.health.state == PrState::Open && p.health.ci == crate::github::Ci::Passing
+    !has_session && p.reviewers.is_empty() && !p.health.is_draft && p.health.state == PrState::Open && p.health.ci == crate::github::Ci::Passing
 }
 
 /// Automation run or meditation: on the board only while it works or waits on the user.
@@ -763,14 +774,14 @@ fn reconcile(app: &AppHandle) {
             save(&g.store);
         }
         for p in &reviews {
-            let dec = decide_review(map.get(&p.session_id), crate::reviews::has_draft(p), p.requested, !cfg.pavilion.auto_review && wants_review(p, map.contains_key(&p.session_id)));
+            let dec = decide_review(map.get(&p.session_id), crate::reviews::has_draft(p), p.requested, !cfg.pavilion.auto_review && wants_review(p, map.contains_key(&p.session_id)), &p.reviewers);
             cards.push(Card { key: p.key.clone(), column: dec.column, ident: format!("{}#{}", p.repo, p.number), title: p.health.title.clone(), repo: p.repo.clone(), reason: dec.reason, view: "reviews".into(), target: p.key.clone(), pr: Some(p.health.clone()), source: Source::Review, stage: Some(Stage::Review), role: map.get(&p.session_id).map(|_| Role::Reviewer), session: map.contains_key(&p.session_id).then(|| p.session_id.clone()), url: p.health.url.clone(), author: match &p.author { crate::reviews::Author::Linear { name, .. } => name.clone(), crate::reviews::Author::Unlinked { login } => format!("@{login}") }, ..Default::default() });
         }
         for (id, s) in &map {
             if sessions::is_adopted(id) {
                 // one of the user's PRs Pavilion picked up: on the board while open, Tempering keeps it moving
                 let Some(p) = prs.get(id).filter(|p| p.state == crate::github::PrState::Open) else { continue };
-                let dec = decide_agent(s).unwrap_or_else(|| d(Column::Watching, "Tempering watches this PR"));
+                let dec = decide_agent(s).unwrap_or_else(|| if approved(p) { d(Column::NeedsYou, "ready to merge") } else { d(Column::Watching, "Tempering watches this PR") });
                 let reason = if s.tempering_turn && !s.tempering_note.is_empty() && dec.column == Column::Working { s.tempering_note.clone() } else { dec.reason };
                 let repo = id.trim_start_matches("pr:").split('/').nth(1).unwrap_or_default().to_string();
                 cards.push(Card { key: id.clone(), column: dec.column, ident: format!("{repo}#{}", p.number), title: p.title.clone(), repo, reason, view: "pavilion".into(), target: id.clone(), pr: Some(p.clone()), session: Some(id.clone()), source: Source::Agent, role: Some(Role::Coder), url: p.url.clone(), ..Default::default() });
@@ -1186,6 +1197,10 @@ mod tests {
         let s = sess("1", "working");
         assert_eq!(col(&run(&i, Some(&s), None, Some(&pr(Overall::CiFailing, PrState::Open)), &r)), (Column::Working, "fixing CI: lint"));
         assert_eq!(col(&run(&i, Some(&sess("1", "idle")), None, Some(&pr(Overall::AwaitingReview, PrState::Open)), &r)).0, Column::Watching);
+        let ready = pr(Overall::ReadyToMerge, PrState::Open);
+        assert_eq!(col(&run(&i, Some(&sess("1", "idle")), None, Some(&ready), &r)).0, Column::Watching); // no review rule: not an approval
+        let ok = PrHealth { review_decision: Some("APPROVED".into()), ..ready };
+        assert_eq!(col(&run(&i, Some(&sess("1", "idle")), None, Some(&ok), &r)), (Column::NeedsYou, "ready to merge"));
     }
 
     #[test]
@@ -1269,11 +1284,14 @@ mod tests {
 
     #[test]
     fn reviews_and_agents() {
-        assert_eq!(col(&decide_review(None, false, true, false)), (Column::Watching, "review requested"));
-        assert_eq!(col(&decide_review(None, false, true, true)), (Column::NeedsYou, "ready for your review"));
-        assert_eq!(col(&decide_review(Some(&sess("review:o/r/1", "working")), false, true, true)), (Column::Working, "review agent running"));
-        assert_eq!(col(&decide_review(Some(&sess("review:o/r/1", "idle")), true, false, false)), (Column::NeedsYou, "review draft ready"));
-        assert_eq!(decide_review(Some(&sess("review:o/r/1", "needsInput")), true, false, false).reason, "review agent asks: reply needed");
+        assert_eq!(col(&decide_review(None, false, true, false, &[])), (Column::Watching, "review requested"));
+        assert_eq!(col(&decide_review(None, false, true, true, &[])), (Column::NeedsYou, "ready for your review"));
+        assert_eq!(col(&decide_review(Some(&sess("review:o/r/1", "working")), false, true, true, &[])), (Column::Working, "review agent running"));
+        assert_eq!(col(&decide_review(Some(&sess("review:o/r/1", "idle")), true, false, false, &[])), (Column::NeedsYou, "review draft ready"));
+        assert_eq!(decide_review(Some(&sess("review:o/r/1", "needsInput")), true, false, false, &[]).reason, "review agent asks: reply needed");
+        let amy = ["amy".to_string()];
+        assert_eq!(col(&decide_review(Some(&sess("review:o/r/1", "idle")), true, false, false, &amy)), (Column::Watching, "reviewed by amy"));
+        assert_eq!(col(&decide_review(None, false, true, true, &amy)), (Column::Watching, "reviewed by amy"));
         assert_eq!(decide_agent(&sess("automation:a:1", "needsInput")).unwrap().column, Column::NeedsYou);
         assert_eq!(decide_agent(&sess("meditation:1", "working")).unwrap().column, Column::Working);
         assert!(decide_agent(&sess("meditation:1", "idle")).is_none());
